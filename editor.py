@@ -2031,24 +2031,41 @@ class ParallelEditor(QMainWindow):
             clear_action = self._recent_menu.addAction("Очистить список")
             clear_action.triggered.connect(self._clear_recent_files)
 
-    def _open_recent_file(self, path: str) -> None:
+    def _open_recent_file(self, file_path: str) -> None:
         """Открыть файл из списка недавних."""
-        p = Path(path)
+        p = Path(file_path)
         if not p.exists():
             reply = QMessageBox.warning(
                 self,
                 "Файл не найден",
-                f"Файл не существует:\n{path}\n\nУдалить его из списка недавних?",
+                f"Файл не существует:\n{file_path}\n\nУдалить его из списка недавних?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply == QMessageBox.StandardButton.Yes:
                 files = self._load_recent_files()
-                files = [f for f in files if f != path]
+                files = [f for f in files if f != file_path]
                 self._save_recent_files(files)
                 self._rebuild_recent_menu()
             return
 
-        self._file_path = p
+        if not file_path:
+            return
+
+        if file_path.endswith(".en.md"):
+            base = file_path[:-6]
+            self._en_path = Path(file_path)
+            self._ru_path = Path(base + ".ru.md")
+        elif file_path.endswith(".ru.md"):
+            base = file_path[:-6]
+            self._ru_path = Path(file_path)
+            self._en_path = Path(base + ".en.md")
+        else:
+            base = file_path
+            self._en_path = Path(file_path)
+            self._ru_path = Path(file_path + ".ru.md")
+
+        self.current_file_base = base
+
         self._load_file()
         self._add_recent_file(str(p))
 
@@ -2534,10 +2551,10 @@ class ParallelEditor(QMainWindow):
             self._ru_path = Path(file_path + ".ru.md")
 
         self.current_file_base = base
-        self._load_files()
+        self._load_file()
         self._add_recent_file(file_path)
 
-    def _load_files(self) -> None:
+    def _load_file(self) -> None:
         self.left_editor._syncing = True
         self.right_editor._syncing = True
 
@@ -2771,7 +2788,7 @@ def main():
         else:
             base = file_path
         window.current_file_base = base
-        window._load_files()
+        window._load_file()
         window._add_recent_file(file_path)
 
     sys.exit(app.exec())
