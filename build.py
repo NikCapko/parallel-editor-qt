@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -86,6 +87,41 @@ def _make_macos_icon() -> Path | None:
     return icns
 
 
+def _configure_macos_bundle(app_path: Path) -> None:
+    """Прописать ассоциацию .md в Info.plist и обновить подпись."""
+    plist_path = app_path / "Contents" / "Info.plist"
+    if not plist_path.exists():
+        return
+
+    with plist_path.open("rb") as f:
+        info = plistlib.load(f)
+
+    info["CFBundleDocumentTypes"] = [
+        {
+            "CFBundleTypeName": "Markdown document",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Alternate",
+            "CFBundleTypeExtensions": ["md", "markdown"],
+            "LSItemContentTypes": ["net.daringfireball.markdown"],
+        }
+    ]
+
+    with plist_path.open("wb") as f:
+        plistlib.dump(info, f)
+
+    if shutil.which("codesign") is None:
+        return
+    result = subprocess.run(
+        ["codesign", "--force", "--deep", "--sign", "-", str(app_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        print("Info.plist обновлён, приложение подписано (ad-hoc).")
+    else:
+        print("Предупреждение: не удалось повторно подписать приложение.")
+
+
 def _pyinstaller_command(onefile: bool, clean: bool) -> list[str]:
     cmd = [
         sys.executable,
@@ -139,6 +175,7 @@ def main() -> None:
 
     if sys.platform == "darwin":
         target = ROOT / "dist" / f"{APP_NAME}.app"
+        _configure_macos_bundle(target)
     elif sys.platform.startswith("win"):
         target = ROOT / "dist" / APP_NAME / f"{APP_NAME}.exe"
     else:

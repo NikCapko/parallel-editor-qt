@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QEvent,
     QPoint,
     QRect,
     QSettings,
@@ -33,6 +34,7 @@ from PySide6.QtGui import (
     QActionGroup,
     QColor,
     QDesktopServices,
+    QFileOpenEvent,
     QFont,
     QKeySequence,
     QPainter,
@@ -2100,23 +2102,7 @@ class ParallelEditor(QMainWindow):
         if not file_path:
             return
 
-        if file_path.endswith(".en.md"):
-            base = file_path[:-6]
-            self._en_path = Path(file_path)
-            self._ru_path = Path(base + ".ru.md")
-        elif file_path.endswith(".ru.md"):
-            base = file_path[:-6]
-            self._ru_path = Path(file_path)
-            self._en_path = Path(base + ".en.md")
-        else:
-            base = file_path
-            self._en_path = Path(file_path)
-            self._ru_path = Path(file_path + ".ru.md")
-
-        self.current_file_base = base
-
-        self._load_file()
-        self._add_recent_file(str(p))
+        self.open_path(file_path)
 
     def _clear_recent_files(self) -> None:
         """Очистить список недавних файлов."""
@@ -2586,22 +2572,44 @@ class ParallelEditor(QMainWindow):
         if not file_path:
             return
 
+        self.open_path(file_path)
+
+    def open_path(self, file_path: str) -> None:
+        """Открыть файл по пути (из диалога, аргументов или Finder)."""
+        if not file_path:
+            return
+
+        p = Path(file_path)
+        if not p.is_file():
+            QMessageBox.warning(
+                self,
+                "Файл не найден",
+                f"Не удалось открыть файл:\n{file_path}",
+            )
+            return
+
         if file_path.endswith(".en.md"):
             base = file_path[:-6]
-            self._en_path = Path(file_path)
+            self._en_path = p
             self._ru_path = Path(base + ".ru.md")
         elif file_path.endswith(".ru.md"):
             base = file_path[:-6]
-            self._ru_path = Path(file_path)
+            self._ru_path = p
             self._en_path = Path(base + ".en.md")
         else:
-            base = file_path
-            self._en_path = Path(file_path)
-            self._ru_path = Path(file_path + ".ru.md")
+            # Одиночный .md (или другой файл): открываем как оригинал.
+            # Пара .ru.md подхватывается, если лежит рядом.
+            base = None
+            self._en_path = p
+            self._ru_path = (
+                p.with_name(p.name[:-3] + ".ru.md")
+                if p.name.endswith(".md")
+                else None
+            )
 
         self.current_file_base = base
         self._load_file()
-        self._add_recent_file(file_path)
+        self._add_recent_file(str(p))
 
     def _load_file(self) -> None:
         self.left_editor._syncing = True
@@ -2822,23 +2830,45 @@ class ParallelEditor(QMainWindow):
             collapsible.set_status(f"▼ {count}", "#1a73e8")
 
 
+class ParallelEditorApplication(QApplication):
+    """QApplication, принимающий файлы, открытые через Finder (macOS)."""
+
+    def __init__(self, argv: list[str]):
+        super().__init__(argv)
+        self._window: ParallelEditor | None = None
+        self._pending_files: list[str] = []
+
+    def set_window(self, window: ParallelEditor) -> None:
+        self._window = window
+        pending, self._pending_files = self._pending_files, []
+        for path in pending:
+            window.open_path(path)
+
+    def event(self, event: QEvent) -> bool:
+        if isinstance(event, QFileOpenEvent):
+            path = event.file()
+            if path:
+                if self._window is None:
+                    self._pending_files.append(path)
+                else:
+                    self._window.open_path(path)
+            return True
+        return super().event(event)
+
+
 def main():
-    app = QApplication(sys.argv)
+    app = ParallelEditorApplication(sys.argv)
     app.setStyle("Fusion")
     app.setOrganizationName("Paralline")
     app.setApplicationName("Paralline")
     window = ParallelEditor()
+    app.set_window(window)
     window.show()
 
-    if len(sys.argv) > 1:
-        file_path = sys.argv[1]
-        if file_path.endswith(".en.md") or file_path.endswith(".ru.md"):
-            base = file_path[:-6]
-        else:
-            base = file_path
-        window.current_file_base = base
-        window._load_file()
-        window._add_recent_file(file_path)
+    for file_path in sys.argv[1:]:
+        if not file_path.startswith("-"):
+            window.open_path(file_path)
+            break
 
     sys.exit(app.exec())
 
