@@ -1949,7 +1949,55 @@ class ParallelEditor(QMainWindow):
             )
         else:
             app.setStyle("Fusion")
-            app.setPalette(app.style().standardPalette())
+            # На macOS в тёмном системном режиме app.style().standardPalette()
+            # возвращает тёмную палитру, поэтому светлую задаём явно.
+            palette = QPalette()
+            palette.setColor(QPalette.ColorRole.Window, QColor(239, 239, 239))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Base, QColor(255, 255, 255))
+            palette.setColor(
+                QPalette.ColorRole.AlternateBase, QColor(247, 247, 247)
+            )
+            palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(255, 255, 220))
+            palette.setColor(QPalette.ColorRole.ToolTipText, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Text, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Button, QColor(239, 239, 239))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor(0, 0, 0))
+            palette.setColor(QPalette.ColorRole.Light, QColor(255, 255, 255))
+            palette.setColor(QPalette.ColorRole.Midlight, QColor(201, 201, 201))
+            palette.setColor(QPalette.ColorRole.Dark, QColor(159, 159, 159))
+            palette.setColor(QPalette.ColorRole.Mid, QColor(183, 183, 183))
+            palette.setColor(QPalette.ColorRole.Shadow, QColor(119, 119, 119))
+            palette.setColor(QPalette.ColorRole.BrightText, QColor(255, 0, 0))
+            palette.setColor(QPalette.ColorRole.Link, QColor(0, 0, 255))
+            palette.setColor(QPalette.ColorRole.Highlight, QColor(48, 140, 198))
+            palette.setColor(
+                QPalette.ColorRole.HighlightedText, QColor(255, 255, 255)
+            )
+            palette.setColor(
+                QPalette.ColorRole.PlaceholderText, QColor(128, 128, 128)
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.Text,
+                QColor(184, 184, 184),
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.ButtonText,
+                QColor(184, 184, 184),
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.WindowText,
+                QColor(184, 184, 184),
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Disabled,
+                QPalette.ColorRole.Base,
+                QColor(239, 239, 239),
+            )
+            app.setPalette(palette)
             app.setStyleSheet("""
                     QScrollBar:vertical { background: #f5f5f5; width: 10px; margin: 0 }
                     QScrollBar::handle:vertical { background: #c8c8c8; min-height: 20px; border-radius: 5px; }
@@ -1971,6 +2019,7 @@ class ParallelEditor(QMainWindow):
         self.right_outline.set_theme(theme)
 
         self.structure_collapsible.set_theme(theme)
+        self.structure_panel.set_theme(theme)
 
         # Сохраняем выбор
         QSettings().setValue("ui/theme", theme)
