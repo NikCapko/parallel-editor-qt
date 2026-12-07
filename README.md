@@ -63,6 +63,23 @@ python editor.py [путь_к_файлу.en.md]
 
 Зависимости: `PySide6`, а также опциональные модули `export_parallel` и `text_corrector` (для экспорта и нормализации).
 
+## Сборка бинарников
+
+Сборка выполняется через PyInstaller под текущую ОС (кросс-компиляция не поддерживается):
+
+```bash
+pip install -r requirements.txt -r requirements-build.txt
+python build.py            # onedir-сборка в dist/
+python build.py --onefile  # один исполняемый файл
+```
+
+Результат:
+- macOS — `dist/ParallelEditor.app` (иконка `.icns` генерируется из `icon/parallel_editor.png`);
+- Windows — `dist/ParallelEditor/ParallelEditor.exe`;
+- Linux — `dist/ParallelEditor/ParallelEditor`.
+
+Промежуточные файлы попадают в `build/` и `dist/` (в `.gitignore`). Чтобы собрать версии для macOS и Windows, запустите скрипт на соответствующей ОС.
+
 ## Горячие клавиши
 
 ### Основные
