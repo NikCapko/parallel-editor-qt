@@ -67,6 +67,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSizePolicy,
+    QSpinBox,
     QStatusBar,
     QTextEdit,
     QVBoxLayout,
@@ -148,8 +149,9 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         self.prev_block_number = -1
 
         base_pt = self.editor.font().pointSize() or 11
+        self._heading_deltas = {1: 8, 2: 6, 3: 4, 4: 2, 5: 1, 6: 0}
         self.heading_fmts = {}
-        for level, delta in [(1, 8), (2, 6), (3, 4), (4, 2), (5, 1), (6, 0)]:
+        for level, delta in self._heading_deltas.items():
             fmt = QTextCharFormat()
             fmt.setFontWeight(QFont.Weight.Bold)
             fmt.setFontPointSize(base_pt + delta)
@@ -187,6 +189,11 @@ class MarkdownHighlighter(QSyntaxHighlighter):
     def set_theme(self, theme: str) -> None:
         self._theme = theme
         self._apply_theme_colors()
+        self.rehighlight()
+
+    def set_base_font_size(self, size: int) -> None:
+        for level, delta in self._heading_deltas.items():
+            self.heading_fmts[level].setFontPointSize(size + delta)
         self.rehighlight()
 
     def _apply_theme_colors(self) -> None:
@@ -485,6 +492,13 @@ class CodeEditor(QPlainTextEdit):
             self._search_all_color = QColor("#fff59d")  # светло-жёлтый
             self._search_current_bg = QColor("#ff9800")  # оранжевый
             self._search_current_fg = QColor("#000000")  # чёрный текст
+
+    def set_font_size(self, size: int) -> None:
+        font = self.font()
+        font.setPointSize(size)
+        self.setFont(font)
+        self._update_number_bar_width()
+        self.highlighter.set_base_font_size(size)
 
     def mousePressEvent(self, event):
         self._mouse_click = True
@@ -1748,6 +1762,9 @@ class ParallelEditor(QMainWindow):
         saved_theme = QSettings().value("ui/theme", "light")
         self.apply_theme(saved_theme)
 
+        # Применяем сохранённый размер текста
+        self._apply_font_size(QSettings().value("ui/font_size", 11, type=int))
+
         self.statusBar().showMessage("Клик по строке — подсветка пары и выравнивание")
 
     @staticmethod
@@ -2198,10 +2215,42 @@ class ParallelEditor(QMainWindow):
         self._theme_group.addAction(self._theme_dark_action)
         self._theme_group.setExclusive(True)
 
+        view_menu.addSeparator()
+        settings_action = QAction("Настройки…", self)
+        settings_action.setShortcut(QKeySequence.StandardKey.Preferences)
+        settings_action.triggered.connect(self._open_settings)
+        view_menu.addAction(settings_action)
+
     def _update_theme_menu(self) -> None:
         """Синхронизирует галочки в меню с текущей темой."""
         self._theme_light_action.setChecked(self._current_theme == "light")
         self._theme_dark_action.setChecked(self._current_theme == "dark")
+
+    def _apply_font_size(self, size: int) -> None:
+        """Применить размер шрифта редакторов и сохранить настройку."""
+        self._font_size = max(8, min(32, int(size)))
+        for editor in self.editors:
+            editor.set_font_size(self._font_size)
+        QSettings().setValue("ui/font_size", self._font_size)
+
+    def _open_settings(self) -> None:
+        """Диалог настроек (пока только размер текста)."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Настройки")
+        layout = QFormLayout(dlg)
+
+        spin = QSpinBox(dlg)
+        spin.setRange(8, 32)
+        spin.setSuffix(" pt")
+        spin.setValue(self._font_size)
+        spin.valueChanged.connect(self._apply_font_size)
+        layout.addRow("Размер текста:", spin)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+
+        dlg.exec()
 
     def _correct_all_text(self) -> None:
         """Применить нормализацию ко всему тексту обеих панелей."""
