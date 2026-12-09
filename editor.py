@@ -1621,12 +1621,12 @@ class ParallelEditor(QMainWindow):
         # Debounce для оглавлений
         self._outline_timer_en = QTimer()
         self._outline_timer_en.setSingleShot(True)
-        self._outline_timer_en.setInterval(1000)
+        self._outline_timer_en.setInterval(500)
         self._outline_timer_en.timeout.connect(self._rebuild_left_outline)
 
         self._outline_timer_ru = QTimer()
         self._outline_timer_ru.setSingleShot(True)
-        self._outline_timer_ru.setInterval(1000)
+        self._outline_timer_ru.setInterval(500)
         self._outline_timer_ru.timeout.connect(self._rebuild_right_outline)
 
         central = QWidget()
