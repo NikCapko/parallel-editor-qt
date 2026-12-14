@@ -10,6 +10,7 @@ Parallel Markdown Editor
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -20,6 +21,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent,
+    QFileSystemWatcher,
     QPoint,
     QRect,
     QSettings,
@@ -1698,8 +1700,6 @@ class ParallelEditor(QMainWindow):
 
         self._en_path = None
         self._ru_path = None
-        self._en_modified = False
-        self._ru_modified = False
         self.current_file_base = None
         self._restoring_positions = False
 
@@ -1708,6 +1708,16 @@ class ParallelEditor(QMainWindow):
         self._positions_timer.setSingleShot(True)
         self._positions_timer.setInterval(500)
         self._positions_timer.timeout.connect(self._save_current_positions)
+
+        # Отслеживание изменений файлов на диске другими программами.
+        self._disk_fingerprints: dict[str, str | None] = {"en": None, "ru": None}
+        self._file_watcher = QFileSystemWatcher(self)
+        self._file_watcher.fileChanged.connect(self._on_watched_path_changed)
+        self._file_watcher.directoryChanged.connect(self._on_watched_path_changed)
+        self._file_check_timer = QTimer(self)
+        self._file_check_timer.setSingleShot(True)
+        self._file_check_timer.setInterval(300)
+        self._file_check_timer.timeout.connect(self._check_external_changes)
 
         # Debounce для оглавлений
         self._outline_timer_en = QTimer()
@@ -1772,6 +1782,14 @@ class ParallelEditor(QMainWindow):
         self.right_editor.paragraph_clicked.connect(self._sync_paragraph)
         self.left_editor.textChanged.connect(lambda: self._on_text_changed("en"))
         self.right_editor.textChanged.connect(lambda: self._on_text_changed("ru"))
+        # Состояние «не сохранено» берём у документа Qt, а не из своих флагов:
+        # так оно согласовано с undo/redo и сбросом при загрузке/сохранении.
+        self.left_editor.document().modificationChanged.connect(
+            self._on_document_modified
+        )
+        self.right_editor.document().modificationChanged.connect(
+            self._on_document_modified
+        )
         self.left_editor.cursorPositionChanged.connect(
             lambda: self._update_active_heading(self.left_editor, self.left_outline)
         )
@@ -2494,6 +2512,8 @@ class ParallelEditor(QMainWindow):
 
         self.left_editor._syncing = True
         self.right_editor._syncing = True
+        was_en_modified = self.left_editor.document().isModified()
+        was_ru_modified = self.right_editor.document().isModified()
         try:
             # Сохранить позиции курсора (блок + столбец + высота на экране)
             en_state = self.left_editor.capture_cursor_state()
@@ -2509,12 +2529,10 @@ class ParallelEditor(QMainWindow):
             self.left_editor._syncing = False
             self.right_editor._syncing = False
 
-        self._en_modified = True
-        self._ru_modified = True
-        if self._en_path:
-            self.lbl_en.setText(f"Оригинал — {self._en_path.name} *")
-        if self._ru_path:
-            self.lbl_ru.setText(f"Перевод — {self._ru_path.name} *")
+        # setPlainText очищает undo-историю и сбрасывает «изменён», поэтому
+        # восстанавливаем состояние вручную: правки остаются несохранёнными.
+        self.left_editor.document().setModified(was_en_modified or new_en != en_text)
+        self.right_editor.document().setModified(was_ru_modified or new_ru != ru_text)
         if hasattr(self, "left_outline"):
             self.left_outline.rebuild(new_en)
             self.right_outline.rebuild(new_ru)
@@ -2566,7 +2584,10 @@ class ParallelEditor(QMainWindow):
         if self._en_path is not None:
             try:
                 self._en_path.write_text(en_text, encoding="utf-8")
-                self._en_modified = False
+                self.left_editor.document().setModified(False)
+                self._refresh_disk_fingerprint("en")
+                self._update_file_watcher()
+                self._update_file_labels()
                 return self._en_path
             except Exception as e:
                 QMessageBox.critical(
@@ -2579,6 +2600,9 @@ class ParallelEditor(QMainWindow):
             try:
                 p.write_text(en_text, encoding="utf-8")
                 self._en_path = p
+                self._refresh_disk_fingerprint("en")
+                self._update_file_watcher()
+                self._update_file_labels()
                 return p
             except Exception as e:
                 QMessageBox.critical(self, "Ошибка", f"Не удалось сохранить:\n{e}")
@@ -2785,19 +2809,31 @@ class ParallelEditor(QMainWindow):
         if side == "en":
             if self.left_editor._syncing:
                 return
-            self._en_modified = True
-            name = self._en_path.name if self._en_path else "Оригинал (.en.md)"
-            self.lbl_en.setText(f"Оригинал — {name} *")
             # Отложить rebuild оглавления
             self._schedule_outline_rebuild("en")
         else:
             if self.right_editor._syncing:
                 return
-            self._ru_modified = True
-            name = self._ru_path.name if self._ru_path else "Перевод (.ru.md)"
-            self.lbl_ru.setText(f"Перевод — {name} *")
             self._schedule_outline_rebuild("ru")
+        # Заголовок и метки панелей обновляет _on_document_modified(),
+        # которому Qt сообщает о смене состояния «изменён».
+
+    def _on_document_modified(self, modified: bool) -> None:
         self._update_title()
+        self._update_file_labels()
+
+    def _update_file_labels(self) -> None:
+        """Обновить подписи панелей и звёздочку несохранённых правок."""
+        en_mark = " *" if self.left_editor.document().isModified() else ""
+        ru_mark = " *" if self.right_editor.document().isModified() else ""
+        if self._en_path and self._en_path.is_file():
+            self.lbl_en.setText(f"Оригинал — {self._en_path.name}{en_mark}")
+        else:
+            self.lbl_en.setText(f"Оригинал (.en.md){en_mark}")
+        if self._ru_path and self._ru_path.is_file():
+            self.lbl_ru.setText(f"Перевод — {self._ru_path.name}{ru_mark}")
+        else:
+            self.lbl_ru.setText(f"Перевод (.ru.md){ru_mark}")
 
     def _update_active_heading(
         self, editor: CodeEditor, outline: HeadingOutline
@@ -2885,26 +2921,28 @@ class ParallelEditor(QMainWindow):
         if en_path and en_path.exists():
             self.left_editor.setPlainText(en_path.read_text(encoding="utf-8"))
             self._en_path = en_path
-            self._en_modified = False
-            self.lbl_en.setText(f"Оригинал — {en_path.name}")
+            self.left_editor.document().setModified(False)
         else:
             self.left_editor.setPlainText("")
-            self.lbl_en.setText("Оригинал (.en.md)")
+            self.left_editor.document().setModified(False)
 
         if ru_path and ru_path.exists():
             self.right_editor.setPlainText(ru_path.read_text(encoding="utf-8"))
             self._ru_path = ru_path
-            self._ru_modified = False
-            self.lbl_ru.setText(f"Перевод — {ru_path.name}")
+            self.right_editor.document().setModified(False)
         else:
             self.right_editor.setPlainText("")
-            self.lbl_ru.setText("Перевод (.ru.md)")
+            self.right_editor.document().setModified(False)
 
         self.left_editor._syncing = False
         self.right_editor._syncing = False
+        self._update_file_labels()
         self.left_outline.rebuild(self.left_editor.toPlainText())
         self.right_outline.rebuild(self.right_editor.toPlainText())
         self._restore_current_positions()
+        # Запомнить состояние диска и включить слежение за файлами.
+        self._refresh_disk_fingerprints()
+        self._update_file_watcher()
         self._update_active_heading(self.left_editor, self.left_outline)
         self._update_active_heading(self.right_editor, self.right_outline)
         self._update_title()
@@ -2927,17 +2965,19 @@ class ParallelEditor(QMainWindow):
             if en_path:
                 en_path.write_text(self.left_editor.toPlainText(), encoding="utf-8")
                 self._en_path = en_path
-                self._en_modified = False
-                self.lbl_en.setText(f"Оригинал — {en_path.name}")
+                self.left_editor.document().setModified(False)
             if ru_path:
                 ru_path.write_text(self.right_editor.toPlainText(), encoding="utf-8")
                 self._ru_path = ru_path
-                self._ru_modified = False
-                self.lbl_ru.setText(f"Перевод — {ru_path.name}")
+                self.right_editor.document().setModified(False)
         except Exception as e:
             QMessageBox.critical(self, "Ошибка", f"Не удалось сохранить:\n{e}")
             return
 
+        # Свежий хэш исключает ложное срабатывание на собственное сохранение.
+        self._refresh_disk_fingerprints()
+        self._update_file_watcher()
+        self._update_file_labels()
         self._update_title()
         self.statusBar().showMessage("Сохранено", 2000)
 
@@ -3034,15 +3074,31 @@ class ParallelEditor(QMainWindow):
         title = "Parallel Markdown Editor"
         if parts:
             title = " | ".join(parts) + " — " + title
-        if self._en_modified or self._ru_modified:
+        if self._is_modified():
             title = "• " + title
         self.setWindowTitle(title)
+
+    def _is_modified(self) -> bool:
+        return (
+            self.left_editor.document().isModified()
+            or self.right_editor.document().isModified()
+        )
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        # На случай пропущенных событий watcher (сетевые ФС, атомарная замена).
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and (self._en_path or self._ru_path)
+        ):
+            self._file_check_timer.start()
 
     def closeEvent(self, event) -> None:
         # Сохранить позицию текущего файла перед выходом.
         self._positions_timer.stop()
         self._save_current_positions()
-        if self._en_modified or self._ru_modified:
+        if self._is_modified():
             reply = QMessageBox.question(
                 self,
                 "Несохранённые изменения",
@@ -3060,6 +3116,192 @@ class ParallelEditor(QMainWindow):
                 event.ignore()
         else:
             event.accept()
+
+    # --- Отслеживание внешних изменений файлов -------------------------
+
+    @staticmethod
+    def _side_label(side: str) -> str:
+        return "Оригинал" if side == "en" else "Перевод"
+
+    def _side_path(self, side: str) -> Path | None:
+        return self._en_path if side == "en" else self._ru_path
+
+    def _side_editor(self, side: str) -> CodeEditor:
+        return self.left_editor if side == "en" else self.right_editor
+
+    def _side_outline(self, side: str) -> HeadingOutline:
+        return self.left_outline if side == "en" else self.right_outline
+
+    @staticmethod
+    def _compute_disk_fingerprint(path: Path | None) -> str | None:
+        """SHA-256 содержимого файла (None, если файла нет)."""
+        if path is None or not path.is_file():
+            return None
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def _refresh_disk_fingerprint(self, side: str) -> None:
+        self._disk_fingerprints[side] = self._compute_disk_fingerprint(
+            self._side_path(side)
+        )
+
+    def _refresh_disk_fingerprints(self) -> None:
+        for side in ("en", "ru"):
+            self._refresh_disk_fingerprint(side)
+
+    def _update_file_watcher(self) -> None:
+        """Следить за обоими файлами и их каталогами.
+
+        Каталоги нужны из-за атомарной замены: при ней файл на миг исчезает,
+        и QFileSystemWatcher сбрасывает путь.
+        """
+        wanted: set[str] = set()
+        for side in ("en", "ru"):
+            path = self._side_path(side)
+            if path is None:
+                continue
+            try:
+                wanted.add(str(path.parent.absolute()))
+                if path.is_file():
+                    wanted.add(str(path.absolute()))
+            except OSError:
+                continue
+
+        watched = set(self._file_watcher.files())
+        watched.update(self._file_watcher.directories())
+        for path in watched - wanted:
+            self._file_watcher.removePath(path)
+        for path in wanted - watched:
+            self._file_watcher.addPath(path)
+
+    def _on_watched_path_changed(self, path: str) -> None:
+        # События приходят пачками — проверяем с небольшой задержкой.
+        self._file_check_timer.start()
+
+    def _check_external_changes(self) -> None:
+        if not (self._en_path or self._ru_path):
+            return
+
+        changed: list[str] = []
+        deleted: list[str] = []
+        for side in ("en", "ru"):
+            path = self._side_path(side)
+            if path is None:
+                continue
+
+            current = self._compute_disk_fingerprint(path)
+            known = self._disk_fingerprints.get(side)
+
+            if current is None:
+                if known is not None:
+                    self._disk_fingerprints[side] = None
+                    deleted.append(side)
+                continue
+
+            if current == known:
+                continue
+
+            # Фиксируем новое состояние диска, чтобы не спрашивать повторно.
+            self._disk_fingerprints[side] = current
+            changed.append(side)
+
+        # Атомарная замена могла снять файл со слежения — восстановим его.
+        self._update_file_watcher()
+
+        if deleted:
+            names = ", ".join(
+                f"«{self._side_path(side).name}»" for side in deleted
+            )
+            if len(deleted) == 1:
+                status = f"Файл удалён с диска: {names}"
+                message = f"Файл {names} был удалён или перемещён.\n"
+            else:
+                status = f"Файлы удалены с диска: {names}"
+                message = f"Файлы {names} были удалены или перемещены.\n"
+            self.statusBar().showMessage(status, 5000)
+            QMessageBox.warning(
+                self,
+                "Файл удалён",
+                message
+                + "Текст остался в редакторе — его можно сохранить заново.",
+            )
+            self._update_file_labels()
+            self._update_title()
+
+        for side in changed:
+            path = self._side_path(side)
+            editor = self._side_editor(side)
+            if editor.document().isModified():
+                self._prompt_reload_external(side)
+            elif self._reload_side_from_disk(side):
+                self.statusBar().showMessage(
+                    f"Файл изменён на диске — перечитан: {path.name}", 4000
+                )
+
+    def _reload_side_from_disk(self, side: str) -> bool:
+        """Перечитать одну панель с диска, сохранив позицию курсора."""
+        path = self._side_path(side)
+        if path is None:
+            return False
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as e:
+            QMessageBox.warning(
+                self,
+                "Не удалось прочитать файл",
+                f"Не удалось перечитать «{path}»:\n{e}",
+            )
+            return False
+
+        editor = self._side_editor(side)
+        outline = self._side_outline(side)
+        editor._syncing = True
+        try:
+            cursor_state = editor.capture_cursor_state()
+            editor.setPlainText(text)
+            editor.restore_cursor_state(cursor_state)
+        finally:
+            editor._syncing = False
+
+        editor.document().setModified(False)
+        self._refresh_disk_fingerprint(side)
+        self._update_file_watcher()
+        outline.rebuild(text)
+        self._update_active_heading(editor, outline)
+        self._update_outline_status(
+            self.left_collapsible if side == "en" else self.right_collapsible, text
+        )
+        self._update_file_labels()
+        self._update_title()
+        self._update_stats()
+        return True
+
+    def _prompt_reload_external(self, side: str) -> None:
+        path = self._side_path(side)
+        if path is None:
+            return
+        label = self._side_label(side)
+        box = QMessageBox(self)
+        box.setWindowTitle("Файл изменён на диске")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"{label} «{path.name}» был изменён другой программой.")
+        box.setInformativeText(
+            "Перезагрузить его с диска?\n"
+            "Несохранённые изменения в редакторе будут потеряны."
+        )
+        reload_btn = box.addButton("Перезагрузить", QMessageBox.ButtonRole.AcceptRole)
+        keep_btn = box.addButton(
+            "Оставить мою версию", QMessageBox.ButtonRole.RejectRole
+        )
+        box.setDefaultButton(keep_btn)
+        box.exec()
+        if box.clickedButton() is reload_btn:
+            if self._reload_side_from_disk(side):
+                self.statusBar().showMessage(
+                    f"Перечитан с диска: {path.name}", 3000
+                )
 
     def _schedule_outline_rebuild(self, side: str) -> None:
         """Запланировать пересборку оглавления с debounce."""
