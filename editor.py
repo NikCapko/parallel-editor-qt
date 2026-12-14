@@ -500,6 +500,93 @@ class CodeEditor(QPlainTextEdit):
         self._update_number_bar_width()
         self.highlighter.set_base_font_size(size)
 
+    def capture_cursor_state(self) -> dict:
+        """Запомнить курсор: позицию, блок, столбец и высоту на экране."""
+        cursor = self.textCursor()
+        block = cursor.block()
+        return {
+            "pos": cursor.position(),
+            "block": block.blockNumber(),
+            "block_text": block.text(),
+            "column": cursor.columnNumber(),
+            "y": self.cursorRect(cursor).top(),
+        }
+
+    def restore_cursor_state(self, state: dict) -> None:
+        """Восстановить курсор по тексту блока и вернуть строку на ту же высоту.
+
+        Позиция в символах после правки текста «съезжает», поэтому надёжнее
+        искать блок по содержимому и восстанавливать столбец внутри него.
+        """
+        if not state:
+            return
+
+        text = str(state.get("block_text", ""))
+        block_num = int(state.get("block", 0) or 0)
+        column = int(state.get("column", 0) or 0)
+
+        doc = self.document()
+        target_block = doc.findBlockByNumber(block_num)
+        if target_block.text() != text and text:
+            # Сначала точное совпадение, затем — без крайних пробелов.
+            target_block = self._find_block_by_text(
+                text, block_num
+            ) or self._find_block_by_text(
+                text.strip(), block_num, strip=True
+            ) or target_block
+
+        if target_block.isValid():
+            column = max(0, min(column, target_block.length() - 1))
+            cursor = QTextCursor(target_block)
+            cursor.setPosition(target_block.position() + column)
+        else:
+            cursor = self.textCursor()
+            pos = int(state.get("pos", 0) or 0)
+            cursor.setPosition(max(0, min(pos, len(self.toPlainText()))))
+
+        self.setTextCursor(cursor)
+
+        if "y" in state:
+            self.scroll_cursor_to_y(cursor, int(state.get("y", 0) or 0))
+
+    def _find_block_by_text(self, text: str, near_block: int, strip: bool = False):
+        """Найти блок с указанным текстом, ближайший к near_block."""
+        best = None
+        best_dist = None
+        block = self.document().begin()
+        number = 0
+        while block.isValid():
+            block_text = block.text().strip() if strip else block.text()
+            if block_text == text:
+                dist = abs(number - near_block)
+                if best_dist is None or dist < best_dist:
+                    best = block
+                    best_dist = dist
+            block = block.next()
+            number += 1
+        return best
+
+    def scroll_cursor_to_y(self, cursor, target_y: int) -> None:
+        """Прокрутить так, чтобы строка курсора была на target_y от верха viewport."""
+        line_height = self.cursorRect(cursor).height() or self.fontMetrics().height()
+        if line_height <= 0:
+            return
+        max_y = self.viewport().height() - line_height
+        if max_y > 0:
+            target_y = max(0, min(target_y, max_y))
+        delta = self.cursorRect(cursor).top() - target_y
+        if abs(delta) < 2:
+            return
+        scrollbar = self.verticalScrollBar()
+        # Значение скроллбара QPlainTextEdit измеряется в строках.
+        units = int(round(delta / line_height))
+        if units == 0:
+            units = 1 if delta > 0 else -1
+        new_value = max(
+            scrollbar.minimum(), min(scrollbar.value() + units, scrollbar.maximum())
+        )
+        scrollbar.setValue(new_value)
+
     def mousePressEvent(self, event):
         self._mouse_click = True
         super().mousePressEvent(event)
@@ -1173,8 +1260,8 @@ class FindReplaceDialog(QDialog):
                 self.status.setStyleSheet("color: #c5221f;")
                 return
 
-            # Сохранить позицию курсора
-            cursor_pos = editor.textCursor().position()
+            # Сохранить позицию курсора (блок + столбец + высота на экране)
+            cursor_state = editor.capture_cursor_state()
 
             # Все замены — одна операция для undo
             cursor = editor.textCursor()
@@ -1196,11 +1283,8 @@ class FindReplaceDialog(QDialog):
 
             cursor.endEditBlock()
 
-            # Восстановить позицию курсора
-            new_text_len = len(editor.toPlainText())
-            cursor = editor.textCursor()
-            cursor.setPosition(min(cursor_pos, max(0, new_text_len)))
-            editor.setTextCursor(cursor)
+            # Восстановить позицию курсора по содержимому блока
+            editor.restore_cursor_state(cursor_state)
 
             total += len(matches)
 
@@ -2154,7 +2238,7 @@ class ParallelEditor(QMainWindow):
                 scrollbar = editor.verticalScrollBar()
                 if "y" in data:
                     # Восстановить строку с курсором на той же высоте экрана.
-                    self._scroll_cursor_to_y(editor, cursor, int(data["y"] or 0))
+                    editor.scroll_cursor_to_y(cursor, int(data["y"] or 0))
                 else:
                     # Старый формат: только значение скроллбара.
                     scroll = int(data.get("scroll", 0) or 0)
@@ -2165,28 +2249,6 @@ class ParallelEditor(QMainWindow):
             self.left_editor._syncing = False
             self.right_editor._syncing = False
             self._restoring_positions = False
-
-    @staticmethod
-    def _scroll_cursor_to_y(editor: "CodeEditor", cursor, target_y: int) -> None:
-        """Прокрутить так, чтобы строка курсора была на target_y от верха viewport."""
-        line_height = editor.cursorRect(cursor).height() or editor.fontMetrics().height()
-        if line_height <= 0:
-            return
-        max_y = editor.viewport().height() - line_height
-        if max_y > 0:
-            target_y = max(0, min(target_y, max_y))
-        delta = editor.cursorRect(cursor).top() - target_y
-        if abs(delta) < 2:
-            return
-        scrollbar = editor.verticalScrollBar()
-        # Значение скроллбара QPlainTextEdit измеряется в строках.
-        units = int(round(delta / line_height))
-        if units == 0:
-            units = 1 if delta > 0 else -1
-        new_value = max(
-            scrollbar.minimum(), min(scrollbar.value() + units, scrollbar.maximum())
-        )
-        scrollbar.setValue(new_value)
 
     def _forget_file_positions(self, paths) -> None:
         """Удалить сохранённые позиции для указанных путей."""
@@ -2433,25 +2495,16 @@ class ParallelEditor(QMainWindow):
         self.left_editor._syncing = True
         self.right_editor._syncing = True
         try:
-            # Сохранить позиции курсора
-            en_pos = self.left_editor.textCursor().position()
-            ru_pos = self.right_editor.textCursor().position()
+            # Сохранить позиции курсора (блок + столбец + высота на экране)
+            en_state = self.left_editor.capture_cursor_state()
+            ru_state = self.right_editor.capture_cursor_state()
 
             self.left_editor.setPlainText(new_en)
             self.right_editor.setPlainText(new_ru)
 
-            # Восстановить курсоры
-            for editor, pos, txt in (
-                (self.left_editor, en_pos, new_en),
-                (self.right_editor, ru_pos, new_ru),
-            ):
-                c = editor.textCursor()
-                c.setPosition(min(pos, max(0, len(txt) - 1)))
-                editor.setTextCursor(c)
-
-            # Отложенное центрирование курсора после завершения layout
-            QTimer.singleShot(0, lambda: self.left_editor.centerCursor())
-            QTimer.singleShot(0, lambda: self.right_editor.centerCursor())
+            # Восстановить курсоры по содержимому блоков и их высоте на экране
+            self.left_editor.restore_cursor_state(en_state)
+            self.right_editor.restore_cursor_state(ru_state)
         finally:
             self.left_editor._syncing = False
             self.right_editor._syncing = False
