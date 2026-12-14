@@ -2093,6 +2093,9 @@ class ParallelEditor(QMainWindow):
             result[str(path)] = {
                 "pos": editor.textCursor().position(),
                 "scroll": editor.verticalScrollBar().value(),
+                # Положение строки с курсором относительно верха viewport,
+                # чтобы восстановить её на том же месте экрана.
+                "y": editor.cursorRect(editor.textCursor()).top(),
             }
         return result
 
@@ -2149,14 +2152,41 @@ class ParallelEditor(QMainWindow):
                 editor.setTextCursor(cursor)
 
                 scrollbar = editor.verticalScrollBar()
-                scroll = int(data.get("scroll", 0) or 0)
-                scrollbar.setValue(
-                    max(scrollbar.minimum(), min(scroll, scrollbar.maximum()))
-                )
+                if "y" in data:
+                    # Восстановить строку с курсором на той же высоте экрана.
+                    self._scroll_cursor_to_y(editor, cursor, int(data["y"] or 0))
+                else:
+                    # Старый формат: только значение скроллбара.
+                    scroll = int(data.get("scroll", 0) or 0)
+                    scrollbar.setValue(
+                        max(scrollbar.minimum(), min(scroll, scrollbar.maximum()))
+                    )
         finally:
             self.left_editor._syncing = False
             self.right_editor._syncing = False
             self._restoring_positions = False
+
+    @staticmethod
+    def _scroll_cursor_to_y(editor: "CodeEditor", cursor, target_y: int) -> None:
+        """Прокрутить так, чтобы строка курсора была на target_y от верха viewport."""
+        line_height = editor.cursorRect(cursor).height() or editor.fontMetrics().height()
+        if line_height <= 0:
+            return
+        max_y = editor.viewport().height() - line_height
+        if max_y > 0:
+            target_y = max(0, min(target_y, max_y))
+        delta = editor.cursorRect(cursor).top() - target_y
+        if abs(delta) < 2:
+            return
+        scrollbar = editor.verticalScrollBar()
+        # Значение скроллбара QPlainTextEdit измеряется в строках.
+        units = int(round(delta / line_height))
+        if units == 0:
+            units = 1 if delta > 0 else -1
+        new_value = max(
+            scrollbar.minimum(), min(scrollbar.value() + units, scrollbar.maximum())
+        )
+        scrollbar.setValue(new_value)
 
     def _forget_file_positions(self, paths) -> None:
         """Удалить сохранённые позиции для указанных путей."""
