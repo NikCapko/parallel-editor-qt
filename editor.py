@@ -1617,6 +1617,13 @@ class ParallelEditor(QMainWindow):
         self._en_modified = False
         self._ru_modified = False
         self.current_file_base = None
+        self._restoring_positions = False
+
+        # Debounce для сохранения позиций курсора/скролла
+        self._positions_timer = QTimer()
+        self._positions_timer.setSingleShot(True)
+        self._positions_timer.setInterval(500)
+        self._positions_timer.timeout.connect(self._save_current_positions)
 
         # Debounce для оглавлений
         self._outline_timer_en = QTimer()
@@ -1717,6 +1724,13 @@ class ParallelEditor(QMainWindow):
         self.left_editor.cursorPositionChanged.connect(self._schedule_stats_update)
         self.right_editor.cursorPositionChanged.connect(self._update_cursor_position)
         self.right_editor.cursorPositionChanged.connect(self._update_cursor_position)
+
+        # Сохранять позицию курсора/скролла (с debounce)
+        for editor in (self.left_editor, self.right_editor):
+            editor.cursorPositionChanged.connect(self._schedule_positions_save)
+            editor.verticalScrollBar().valueChanged.connect(
+                self._schedule_positions_save
+            )
 
         # Инициализация проверки структуры
         self.structure_checker = StructureChecker()
@@ -2050,6 +2064,111 @@ class ParallelEditor(QMainWindow):
     MAX_RECENT_FILES = 10
     _RECENT_FILES_KEY = "recent_files"
 
+    MAX_POSITION_ENTRIES = 200
+    _FILE_POSITIONS_KEY = "file_positions"
+
+    def _load_file_positions(self) -> dict:
+        """Загрузить сохранённые позиции курсора/скролла по путям файлов."""
+        data = QSettings().value(self._FILE_POSITIONS_KEY, {}) or {}
+        return dict(data) if isinstance(data, dict) else {}
+
+    def _save_file_positions(self, positions: dict) -> None:
+        """Сохранить словарь позиций в QSettings."""
+        QSettings().setValue(self._FILE_POSITIONS_KEY, positions)
+
+    def _editor_positions(self) -> dict:
+        """Текущие позиции панелей: путь файла → {pos, scroll}."""
+        result = {}
+        for path, editor in (
+            (self._en_path, self.left_editor),
+            (self._ru_path, self.right_editor),
+        ):
+            if not path:
+                continue
+            try:
+                if not Path(path).is_file():
+                    continue
+            except OSError:
+                continue
+            result[str(path)] = {
+                "pos": editor.textCursor().position(),
+                "scroll": editor.verticalScrollBar().value(),
+            }
+        return result
+
+    def _schedule_positions_save(self, *_args) -> None:
+        """Запланировать сохранение позиции (debounce)."""
+        if self._restoring_positions:
+            return
+        self._positions_timer.start()
+
+    def _save_current_positions(self) -> None:
+        """Сохранить позиции открытых файлов."""
+        if self._restoring_positions:
+            return
+        updates = self._editor_positions()
+        if not updates:
+            return
+
+        positions = self._load_file_positions()
+        # Переносим обновлённые пути в конец, чтобы при обрезке
+        # удалялись самые старые записи.
+        for path in updates:
+            positions.pop(path, None)
+        positions.update(updates)
+
+        if len(positions) > self.MAX_POSITION_ENTRIES:
+            for path in list(positions)[: len(positions) - self.MAX_POSITION_ENTRIES]:
+                positions.pop(path, None)
+
+        self._save_file_positions(positions)
+
+    def _restore_current_positions(self) -> None:
+        """Восстановить позиции курсора/скролла для открытых файлов."""
+        positions = self._load_file_positions()
+        self._restoring_positions = True
+        self.left_editor._syncing = True
+        self.right_editor._syncing = True
+        try:
+            for path, editor in (
+                (self._en_path, self.left_editor),
+                (self._ru_path, self.right_editor),
+            ):
+                if not path:
+                    continue
+                data = positions.get(str(path))
+                if not isinstance(data, dict):
+                    continue
+
+                # Позиция могла выйти за пределы файла после изменений.
+                text_len = len(editor.toPlainText())
+                pos = int(data.get("pos", 0) or 0)
+                pos = max(0, min(pos, text_len))
+                cursor = editor.textCursor()
+                cursor.setPosition(pos)
+                editor.setTextCursor(cursor)
+
+                scrollbar = editor.verticalScrollBar()
+                scroll = int(data.get("scroll", 0) or 0)
+                scrollbar.setValue(
+                    max(scrollbar.minimum(), min(scroll, scrollbar.maximum()))
+                )
+        finally:
+            self.left_editor._syncing = False
+            self.right_editor._syncing = False
+            self._restoring_positions = False
+
+    def _forget_file_positions(self, paths) -> None:
+        """Удалить сохранённые позиции для указанных путей."""
+        positions = self._load_file_positions()
+        removed = False
+        for path in paths:
+            if path and str(path) in positions:
+                positions.pop(str(path), None)
+                removed = True
+        if removed:
+            self._save_file_positions(positions)
+
     def _load_recent_files(self) -> list[str]:
         """Загрузить список недавних файлов из QSettings."""
         s = QSettings()
@@ -2113,6 +2232,7 @@ class ParallelEditor(QMainWindow):
                 files = self._load_recent_files()
                 files = [f for f in files if f != file_path]
                 self._save_recent_files(files)
+                self._forget_file_positions([file_path])
                 self._rebuild_recent_menu()
             return
 
@@ -2124,6 +2244,7 @@ class ParallelEditor(QMainWindow):
     def _clear_recent_files(self) -> None:
         """Очистить список недавних файлов."""
         self._save_recent_files([])
+        self._save_file_positions({})
         self._rebuild_recent_menu()
 
     def _create_menu(self):
@@ -2628,6 +2749,9 @@ class ParallelEditor(QMainWindow):
         if not file_path:
             return
 
+        # Запомнить позицию текущего файла перед переключением.
+        self._save_current_positions()
+
         p = Path(file_path)
         if not p.is_file():
             QMessageBox.warning(
@@ -2697,6 +2821,7 @@ class ParallelEditor(QMainWindow):
         self.right_editor._syncing = False
         self.left_outline.rebuild(self.left_editor.toPlainText())
         self.right_outline.rebuild(self.right_editor.toPlainText())
+        self._restore_current_positions()
         self._update_active_heading(self.left_editor, self.left_outline)
         self._update_active_heading(self.right_editor, self.right_outline)
         self._update_title()
@@ -2831,6 +2956,9 @@ class ParallelEditor(QMainWindow):
         self.setWindowTitle(title)
 
     def closeEvent(self, event) -> None:
+        # Сохранить позицию текущего файла перед выходом.
+        self._positions_timer.stop()
+        self._save_current_positions()
         if self._en_modified or self._ru_modified:
             reply = QMessageBox.question(
                 self,
